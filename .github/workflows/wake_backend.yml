@@ -1,0 +1,58 @@
+name: Wake Render backend
+
+# The backend runs on Render's free tier, which sleeps after 15 min idle and
+# takes ~1 min to start. cron-job.org pings every 10 min to keep it awake, but
+# its requests to a *sleeping* service fail instantly without waking it. This
+# workflow does the waking: it waits through the full cold start.
+#
+# GitHub cron is UTC-only, so these lines cover weekday business hours in both
+# PST and PDT; the first step skips runs outside 07:30–18:00 America/Vancouver.
+
+"on":
+  schedule:
+    - cron: "15,45 14-23 * * 1-5"  # Mon–Fri UTC afternoon/evening
+    - cron: "15,45 0-1 * * 2-6"    # Mon–Fri Vancouver evening = next UTC day
+  workflow_dispatch: {}            # manual "Run workflow" from the Actions tab
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wake-backend
+  cancel-in-progress: false
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Wake backend
+        env:
+          RENDER_URL: ${{ secrets.RENDER_URL }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = "schedule" ]; then
+            dow=$(TZ=America/Vancouver date +%u)              # 1=Mon … 7=Sun
+            hm=$((10#$(TZ=America/Vancouver date +%H%M)))
+            if [ "$dow" -gt 5 ] || [ "$hm" -lt 730 ] || [ "$hm" -gt 1800 ]; then
+              echo "Outside weekday 07:30–18:00 Vancouver time; skipping."
+              exit 0
+            fi
+          fi
+
+          if [ -z "$RENDER_URL" ]; then
+            echo "::error::RENDER_URL secret is not set"
+            exit 1
+          fi
+
+          for attempt in 1 2 3 4; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -m 180 "$RENDER_URL/" || true)
+            echo "Attempt $attempt: HTTP $code"
+            if [ "$code" = "200" ]; then
+              exit 0
+            fi
+            sleep 15
+          done
+
+          echo "::error::Backend did not return 200 after 4 attempts"
+          exit 1
